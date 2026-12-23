@@ -86,7 +86,7 @@ struct Job {
 enum Phase {
     Idle,
     /// Recording, or monitoring without recording (see [`Recorder::is_monitor`]).
-    Recording(Recorder),
+    Recording(Box<Recorder>),
     Finishing(Arc<Mutex<Job>>),
 }
 
@@ -296,7 +296,7 @@ impl MultiRecorderApp {
         ) {
             Ok(rec) => {
                 self.last_session = Some(rec.dir().to_path_buf());
-                self.phase = Phase::Recording(rec);
+                self.phase = Phase::Recording(Box::new(rec));
             }
             Err(e) => self.message(format!("Could not start recording: {e:#}")),
         }
@@ -310,7 +310,7 @@ impl MultiRecorderApp {
         ) {
             Ok(rec) => {
                 self.message(format!("Monitor log: {}", rec.log_path().display()));
-                self.phase = Phase::Recording(rec);
+                self.phase = Phase::Recording(Box::new(rec));
             }
             Err(e) => self.message(format!("Could not start monitoring: {e:#}")),
         }
@@ -320,6 +320,7 @@ impl MultiRecorderApp {
         let Phase::Recording(rec) = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return;
         };
+        let rec = *rec;
         let job = Arc::new(Mutex::new(Job {
             text: "Stopping…".into(),
             ..Default::default()
