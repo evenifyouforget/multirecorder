@@ -57,6 +57,9 @@ impl TrackMeta {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SessionMeta {
     pub version: u32,
+    /// Multirecorder version that created this session. Absent in older sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
     pub started_at: String,
     pub state: SessionState,
     pub tracks: Vec<TrackMeta>,
@@ -66,6 +69,7 @@ impl SessionMeta {
     pub fn new(tracks: Vec<TrackMeta>) -> Self {
         Self {
             version: META_VERSION,
+            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             started_at: chrono::Local::now().to_rfc3339(),
             state: SessionState::Recording,
             tracks,
@@ -91,6 +95,56 @@ impl SessionMeta {
         sync_dir(dir);
         Ok(())
     }
+}
+
+/// App version and OS/architecture string logged at session start.
+pub fn app_and_os_info() -> String {
+    format!(
+        "multirecorder {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        os_info()
+    )
+}
+
+#[cfg(windows)]
+fn os_info() -> String {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        os_version_info_size: u32,
+        major_version: u32,
+        minor_version: u32,
+        build_number: u32,
+        platform_id: u32,
+        csd_version: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
+    let mut info = OsVersionInfoW {
+        os_version_info_size: size_of::<OsVersionInfoW>() as u32,
+        major_version: 0,
+        minor_version: 0,
+        build_number: 0,
+        platform_id: 0,
+        csd_version: [0; 128],
+    };
+    if unsafe { RtlGetVersion(&mut info) } == 0 {
+        format!(
+            "windows {}.{}.{}, {}",
+            info.major_version,
+            info.minor_version,
+            info.build_number,
+            std::env::consts::ARCH
+        )
+    } else {
+        format!("{}, {}", std::env::consts::OS, std::env::consts::ARCH)
+    }
+}
+
+#[cfg(not(windows))]
+fn os_info() -> String {
+    format!("{}, {}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Session start for people lining up recordings by clock: local time with
@@ -279,6 +333,7 @@ mod tests {
             {"raw_file":"01-a.f32","device_name":"a","device_id":"i","sample_rate":48000,"channels":2}]}"#;
         let meta: SessionMeta = serde_json::from_str(json).unwrap();
         assert!(!meta.tracks[0].loopback);
+        assert_eq!(meta.app_version, None);
     }
 
     #[test]
