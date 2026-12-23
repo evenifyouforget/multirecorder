@@ -72,8 +72,10 @@ won't show up.
 
 **Logs** (top right) lists the logs of past recordings and monitoring in the
 output folder, newest first, and shows the selected one; the current session's
-log follows along while it runs (**Log** button). Text can be selected and
-copied, or copied whole with **Copy all**.
+log follows along while it runs (**Log** button). Each log starts with the app
+version and OS build, and repeated identical driver warnings are summarized to
+keep logs readable. Text can be selected and copied, or copied whole with
+**Copy all**.
 
 ### Lining up recordings from several computers
 
