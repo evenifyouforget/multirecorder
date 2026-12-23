@@ -844,11 +844,18 @@ impl MultiRecorderApp {
                     .iter()
                     .filter(|d| self.settings.selected.contains(&d.key()))
                     .collect();
+                let app_count = self.selected_apps().len();
                 let rate = selected
                     .iter()
                     .map(|d| resources::track_disk_rate(d.sample_rate, d.channels, format))
-                    .sum();
-                (rate, selected.len(), None)
+                    .sum::<f64>()
+                    + app_count as f64
+                        * resources::track_disk_rate(
+                            apps::APP_SAMPLE_RATE,
+                            apps::APP_CHANNELS,
+                            format,
+                        );
+                (rate, selected.len() + app_count, None)
             }
         };
         let recording = busiest.is_some();
