@@ -213,7 +213,10 @@ fn app_not_available_waits_and_quiet_app_is_not_a_failure() {
 #[cfg(windows)]
 #[test]
 fn windows_helper_answers_cleanly() {
-    use std::process::Command;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
     let exe = env!("CARGO_BIN_EXE_multirecorder");
     let run = |args: &[&str]| {
         let out = Command::new(exe).args(args).output().unwrap();
@@ -239,4 +242,53 @@ fn windows_helper_answers_cleanly() {
     assert_eq!(stdout[0], b'F');
     let msg = String::from_utf8_lossy(&stdout[5..]);
     assert_eq!(msg, "no-such-app-4f2a is not running");
+
+    // Excluding a nonexistent app exercises the real ActivateAudioInterfaceAsync
+    // path against our own PID (catching PROPVARIANT/heap-corruption bugs).
+    let mut child = Command::new(exe)
+        .args([
+            multirecorder::apps::CAPTURE_ARG,
+            "exclude",
+            "no-such-app-4f2a.exe",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        loop {
+            let mut header = [0u8; 5];
+            if stdout.read_exact(&mut header).is_err() {
+                let _ = tx.send(None);
+                return;
+            }
+            let len = u32::from_le_bytes(header[1..].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            if stdout.read_exact(&mut payload).is_err() {
+                let _ = tx.send(None);
+                return;
+            }
+            if matches!(header[0], b'H' | b'F') {
+                let _ = tx.send(Some((header[0], payload)));
+                return;
+            }
+        }
+    });
+    let outcome = rx.recv_timeout(Duration::from_secs(5));
+    let _ = child.kill();
+    let status = child.wait().ok();
+    let _ = reader.join();
+    match outcome {
+        Ok(Some((b'H', _))) => {}
+        Ok(Some((b'F', payload))) => {
+            let msg = String::from_utf8_lossy(&payload);
+            assert!(!msg.is_empty(), "empty fatal message");
+        }
+        Ok(Some((kind, _))) => panic!("unexpected frame kind: {kind:?}"),
+        Ok(None) => panic!("helper exited before heartbeat or fatal frame: {status:?}"),
+        Err(_) => panic!("helper timed out before heartbeat or fatal frame: {status:?}"),
+    }
 }

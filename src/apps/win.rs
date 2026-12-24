@@ -47,6 +47,16 @@ fn com_init() -> Result<(), String> {
         .map_err(|e| format!("COM init failed: {e}"))
 }
 
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 struct Process {
     pid: u32,
     parent: u32,
@@ -56,31 +66,33 @@ struct Process {
 fn processes() -> Result<Vec<Process>, String> {
     let mut found = Vec::new();
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-            .map_err(|e| format!("cannot list processes: {e}"))?;
+        let snap = OwnedHandle(
+            CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+                .map_err(|e| format!("cannot list processes: {e}"))?,
+        );
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+        let mut ok = Process32FirstW(snap.0, &mut entry).is_ok();
         while ok {
-            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
             found.push(Process {
                 pid: entry.th32ProcessID,
                 parent: entry.th32ParentProcessID,
                 exe: String::from_utf16_lossy(&entry.szExeFile[..len]),
             });
-            ok = Process32NextW(snap, &mut entry).is_ok();
+            ok = Process32NextW(snap.0, &mut entry).is_ok();
         }
-        let _ = CloseHandle(snap);
     }
     Ok(found)
 }
 
-/// The topmost running process of `exe` (its parent is a different program),
-/// whose process tree holds all of the app's audio. Lowest PID if several.
-fn root_process(exe: &str) -> Result<Option<u32>, String> {
-    let all = processes()?;
+fn matching_roots(all: &[Process], exe: &str) -> Vec<u32> {
     let by_pid: HashMap<u32, &Process> = all.iter().map(|p| (p.pid, p)).collect();
     let mut roots: Vec<u32> = all
         .iter()
@@ -93,14 +105,57 @@ fn root_process(exe: &str) -> Result<Option<u32>, String> {
         .map(|p| p.pid)
         .collect();
     roots.sort_unstable();
-    Ok(roots.first().copied())
+    roots
 }
 
-/// Programs with an audio session on any active output device.
-pub fn list_apps() -> Result<Vec<AppInfo>, String> {
-    com_init()?;
-    let names: HashMap<u32, String> = processes()?.into_iter().map(|p| (p.pid, p.exe)).collect();
-    let mut apps = Vec::new();
+/// Picks the best root process for `exe`: prefers the tree owning an active
+/// (playing) audio session, then any audio session, then the lowest-PID root.
+fn pick_root(all: &[Process], sessions: &[(u32, bool)], exe: &str) -> Option<u32> {
+    let roots = matching_roots(all, exe);
+    if roots.len() <= 1 {
+        return roots.first().copied();
+    }
+    let by_pid: HashMap<u32, &Process> = all.iter().map(|p| (p.pid, p)).collect();
+    let mut best_playing: Option<u32> = None;
+    let mut best_any: Option<u32> = None;
+    for &(pid, playing) in sessions {
+        let mut cur = Some(pid);
+        let mut root = None;
+        for _ in 0..64 {
+            let Some(c) = cur else { break };
+            let Some(proc) = by_pid.get(&c) else { break };
+            if proc.exe.eq_ignore_ascii_case(exe) && roots.binary_search(&c).is_ok() {
+                root = Some(c);
+                break;
+            }
+            cur = (proc.parent != c && proc.parent != 0).then_some(proc.parent);
+        }
+        if let Some(r) = root {
+            best_any = Some(best_any.map_or(r, |b| b.min(r)));
+            if playing {
+                best_playing = Some(best_playing.map_or(r, |b| b.min(r)));
+            }
+        }
+    }
+    best_playing.or(best_any).or_else(|| roots.first().copied())
+}
+
+/// The topmost running process of `exe` (its parent is a different program),
+/// whose process tree holds all of the app's audio. When several roots exist,
+/// prefer one that currently owns an audio session.
+fn root_process(exe: &str) -> Result<Option<u32>, String> {
+    let all = processes()?;
+    let roots = matching_roots(&all, exe);
+    if roots.len() <= 1 {
+        return Ok(roots.first().copied());
+    }
+    let sessions = audio_sessions().unwrap_or_default();
+    Ok(pick_root(&all, &sessions, exe))
+}
+
+/// Audio sessions `(pid, playing)` on all active output devices (excludes PID 0).
+fn audio_sessions() -> Result<Vec<(u32, bool)>, String> {
+    let mut found = Vec::new();
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -127,19 +182,32 @@ pub fn list_apps() -> Result<Vec<AppInfo>, String> {
                 };
                 let pid = session.GetProcessId().unwrap_or(0);
                 // PID 0 is the system sounds session.
-                let Some(exe) = names.get(&pid).filter(|_| pid != 0) else {
+                if pid == 0 {
                     continue;
-                };
+                }
                 let playing = session
                     .GetState()
                     .is_ok_and(|s| s == AudioSessionStateActive);
-                apps.push(AppInfo {
-                    exe: exe.clone(),
-                    playing,
-                });
+                found.push((pid, playing));
             }
         }
     }
+    Ok(found)
+}
+
+/// Programs with an audio session on any active output device.
+pub fn list_apps() -> Result<Vec<AppInfo>, String> {
+    com_init()?;
+    let names: HashMap<u32, String> = processes()?.into_iter().map(|p| (p.pid, p.exe)).collect();
+    let apps = audio_sessions()?
+        .into_iter()
+        .filter_map(|(pid, playing)| {
+            names.get(&pid).map(|exe| AppInfo {
+                exe: exe.clone(),
+                playing,
+            })
+        })
+        .collect();
     Ok(apps)
 }
 
@@ -173,9 +241,11 @@ fn activate(pid: u32, exclude: bool) -> Result<IAudioClient, String> {
             },
         },
     };
-    // Points at `params`, which outlives the call. PROPVARIANT's contents are
-    // ManuallyDrop, so the blob is never freed by Windows' allocator.
-    let prop = PROPVARIANT {
+    // Points at `params`, which lives on the stack until `operation` completes.
+    // `windows` implements `Drop` on `PROPVARIANT` via `PropVariantClear`, which
+    // would call `CoTaskMemFree` on our stack pointer (0xc0000374). Wrap the
+    // whole `PROPVARIANT` in `ManuallyDrop` so Windows never tries to free it.
+    let prop = ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BLOB,
@@ -190,14 +260,14 @@ fn activate(pid: u32, exclude: bool) -> Result<IAudioClient, String> {
                 },
             }),
         },
-    };
+    });
     let (tx, rx) = mpsc::channel();
     let handler: IActivateAudioInterfaceCompletionHandler = Activated(Mutex::new(Some(tx))).into();
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&prop),
+            Some(&raw const *prop),
             &handler,
         )
     }
@@ -208,6 +278,7 @@ fn activate(pid: u32, exclude: bool) -> Result<IAudioClient, String> {
     let mut client = None;
     unsafe { operation.GetActivateResult(&mut result, &mut client) }
         .map_err(|e| unsupported(&e))?;
+    drop(operation);
     result.ok().map_err(|e| unsupported(&e))?;
     client
         .ok_or_else(|| "no audio client".to_string())?
@@ -257,15 +328,16 @@ pub fn capture(target: &AppTarget, out: &mut FrameWriter<impl Write>) -> Result<
     let init = |f: &WAVEFORMATEX| unsafe {
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, f, None)
     };
-    if init(&format(WAVE_FORMAT_IEEE_FLOAT, 32)).is_err() {
+    if let Err(float_err) = init(&format(WAVE_FORMAT_IEEE_FLOAT, 32)) {
         float = false;
-        init(&format(WAVE_FORMAT_PCM, 16)).map_err(|e| format!("cannot start capture: {e}"))?;
+        init(&format(WAVE_FORMAT_PCM, 16))
+            .map_err(|e| format!("cannot start capture (pcm16: {e}; f32: {float_err})"))?;
     }
-    let event: HANDLE =
-        unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
+    let event =
+        OwnedHandle(unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?);
     let capture: IAudioCaptureClient;
     unsafe {
-        client.SetEventHandle(event).map_err(|e| e.to_string())?;
+        client.SetEventHandle(event.0).map_err(|e| e.to_string())?;
         capture = client.GetService().map_err(|e| e.to_string())?;
         client
             .Start()
@@ -276,7 +348,11 @@ pub fn capture(target: &AppTarget, out: &mut FrameWriter<impl Write>) -> Result<
     } else {
         "capturing"
     };
-    let _ = out.info(&format!("{what} {} (process {pid})", target.exe));
+    let fmt = if float { "f32" } else { "pcm16" };
+    let _ = out.info(&format!(
+        "{what} {} (process {pid}, {fmt}, {APP_SAMPLE_RATE} Hz)",
+        target.exe
+    ));
     let gone = |e: std::io::Error| format!("recorder went away: {e}");
     out.heartbeat().map_err(gone)?;
 
@@ -284,7 +360,7 @@ pub fn capture(target: &AppTarget, out: &mut FrameWriter<impl Write>) -> Result<
     let mut last_beat = Instant::now();
     let mut last_check = Instant::now();
     loop {
-        let wait = unsafe { WaitForSingleObject(event, HEARTBEAT.as_millis() as u32) };
+        let wait = unsafe { WaitForSingleObject(event.0, HEARTBEAT.as_millis() as u32) };
         if wait == WAIT_OBJECT_0 {
             loop {
                 let frames = unsafe { capture.GetNextPacketSize() }.map_err(|e| e.to_string())?;
@@ -306,7 +382,9 @@ pub fn capture(target: &AppTarget, out: &mut FrameWriter<impl Write>) -> Result<
                     samples.extend(s.iter().map(|&v| f32::from(v) / 32768.0));
                 }
                 unsafe { capture.ReleaseBuffer(frames) }.map_err(|e| e.to_string())?;
-                out.audio(&samples).map_err(gone)?;
+                if frames > 0 {
+                    out.audio(&samples).map_err(gone)?;
+                }
             }
         }
         if last_beat.elapsed() >= HEARTBEAT {
@@ -329,5 +407,54 @@ pub fn capture(target: &AppTarget, out: &mut FrameWriter<impl Write>) -> Result<
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(pid: u32, parent: u32, exe: &str) -> Process {
+        Process {
+            pid,
+            parent,
+            exe: exe.into(),
+        }
+    }
+
+    #[test]
+    fn pick_root_prefers_audio_session_tree() {
+        // Two independent Brave roots: PID 100 (updater/background) and PID 500
+        // (browser) with child PID 510 playing audio.
+        let all = vec![
+            proc(1, 0, "explorer.exe"),
+            proc(100, 1, "brave.exe"),
+            proc(500, 1, "brave.exe"),
+            proc(510, 500, "brave.exe"),
+            proc(520, 510, "audio_helper.exe"),
+        ];
+        // No sessions: falls back to lowest-PID root.
+        assert_eq!(pick_root(&all, &[], "brave.exe"), Some(100));
+        // Inactive session on PID 500 beats PID 100 with no session.
+        assert_eq!(pick_root(&all, &[(510, false)], "brave.exe"), Some(500));
+        // Playing session through a differently named child resolves to PID 500.
+        assert_eq!(
+            pick_root(&all, &[(100, false), (520, true)], "brave.exe"),
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn pick_root_single_and_cycle_safe() {
+        let single = vec![proc(1, 0, "explorer.exe"), proc(42, 1, "firefox.exe")];
+        assert_eq!(pick_root(&single, &[], "Firefox.EXE"), Some(42));
+        // Parent cycle among non-root processes must terminate cleanly.
+        let cyclic = vec![
+            proc(10, 0, "app.exe"),
+            proc(20, 0, "app.exe"),
+            proc(30, 31, "helper.exe"),
+            proc(31, 30, "helper.exe"),
+        ];
+        assert_eq!(pick_root(&cyclic, &[(30, true)], "app.exe"), Some(10));
     }
 }

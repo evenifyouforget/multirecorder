@@ -180,6 +180,7 @@ impl Recorder {
         meta.started_at = started.to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
         meta.save(&dir)?;
         log.line(&format!("recording started in {}", dir.display()));
+        log.line(&session::app_and_os_info());
         log.line(&format!(
             "start time: {} = 0:00 in every track (this computer's clock)",
             session::format_start(&started)
@@ -213,6 +214,7 @@ impl Recorder {
         let metas = track_metas(&specs, |_, _| String::new());
         let files = metas.iter().map(|_| None).collect();
         log.line("monitoring started (not recording)");
+        log.line(&session::app_and_os_info());
         let mut rec = Self {
             dir: root.to_path_buf(),
             meta: None,
@@ -541,6 +543,64 @@ struct GapLog {
     total_frames: u64,
 }
 
+/// Rate-limits repeated identical non-fatal stream events (e.g. a virtual
+/// cable firing WASAPI discontinuity notifications dozens of times a second)
+/// so logs stay small and readable while keeping the exact repeat count.
+struct EventThrottle {
+    interval: Duration,
+    last_msg: String,
+    suppressed: u64,
+    last_logged: Option<Instant>,
+}
+
+impl EventThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_msg: String::new(),
+            suppressed: 0,
+            last_logged: None,
+        }
+    }
+
+    fn record(&mut self, now: Instant, msg: &str, name: &str, log: &SessionLog) {
+        if self
+            .last_logged
+            .is_some_and(|t| now.duration_since(t) < self.interval)
+            && msg == self.last_msg
+        {
+            self.suppressed += 1;
+            return;
+        }
+        self.flush(name, log);
+        log.line(&format!("{name}: {msg}"));
+        self.last_msg.clear();
+        self.last_msg.push_str(msg);
+        self.last_logged = Some(now);
+    }
+
+    fn maybe_flush(&mut self, now: Instant, name: &str, log: &SessionLog) {
+        if self.suppressed > 0
+            && self
+                .last_logged
+                .is_some_and(|t| now.duration_since(t) >= self.interval)
+        {
+            self.flush(name, log);
+            self.last_logged = Some(now);
+        }
+    }
+
+    fn flush(&mut self, name: &str, log: &SessionLog) {
+        if self.suppressed > 0 {
+            log.line(&format!(
+                "{name}: {} (repeated {} more time(s))",
+                self.last_msg, self.suppressed
+            ));
+            self.suppressed = 0;
+        }
+    }
+}
+
 enum GapCheck {
     /// No gap: write the audio.
     Drain,
@@ -822,6 +882,7 @@ impl TrackWorker {
             self.sample_rate,
         );
         let mut gap_log = GapLog::default();
+        let mut event_throttle = EventThrottle::new(Duration::from_secs(5));
         let mut levels = vec![0.0f32; usize::from(self.channels)];
         let mut last_meter = Instant::now();
         let mut history = LevelHistory::new(last_meter);
@@ -873,6 +934,11 @@ impl TrackWorker {
                     }
                     Err(e) => {
                         if e != last_error {
+                            while let Ok(ev) = events.try_recv() {
+                                if !ev.fatal {
+                                    self.log.line(&format!("{}: {}", self.name, ev.message));
+                                }
+                            }
                             self.log.line(&format!(
                                 "{}: cannot open device: {e} (retrying)",
                                 self.name
@@ -943,9 +1009,10 @@ impl TrackWorker {
                     if ev.fatal {
                         failure = Some(ev.message);
                     } else {
-                        self.log.line(&format!("{}: {}", self.name, ev.message));
+                        event_throttle.record(now, &ev.message, &self.name, &self.log);
                     }
                 }
+                event_throttle.maybe_flush(now, &self.name, &self.log);
                 // A quiet loopback source is not a stalled one.
                 if failure.is_none()
                     && !self.loopback
@@ -968,6 +1035,7 @@ impl TrackWorker {
                         )?;
                     }
                     drain(&mut dead.consumer, &mut self.writer, &mut analyzer, limit)?;
+                    event_throttle.flush(&self.name, &self.log);
                     self.log.line(&format!("{}: lost device: {msg}", self.name));
                     self.set_state(TrackState::Reconnecting(msg.clone()));
                     last_error = msg;
@@ -1012,6 +1080,7 @@ impl TrackWorker {
                     }
                     drain(&mut s.consumer, &mut self.writer, &mut analyzer, limit)?;
                 }
+                event_throttle.flush(&self.name, &self.log);
                 self.log_new_events(&mut reported, &analyzer.warnings(), &mut gap_log);
                 let end = self.timeline_frames(t);
                 silence += self.writer.pad_to(end)?;

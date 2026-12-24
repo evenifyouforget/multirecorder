@@ -243,6 +243,23 @@ fn exited(child: &Mutex<Child>) -> Option<std::process::ExitStatus> {
     child.lock().ok()?.try_wait().ok().flatten()
 }
 
+fn describe_exit_code(code: i32) -> Option<&'static str> {
+    match code as u32 {
+        0xc000_0374 => Some("heap corruption"),
+        0xc000_0005 => Some("access violation"),
+        0xc000_00fd => Some("stack overflow"),
+        0xc000_0135 => Some("missing DLL"),
+        _ => None,
+    }
+}
+
+fn format_exit_status(status: std::process::ExitStatus) -> String {
+    match status.code().and_then(describe_exit_code) {
+        Some(reason) => format!("{status}, {reason}"),
+        None => status.to_string(),
+    }
+}
+
 enum Started {
     Ok,
     Failed(String),
@@ -332,7 +349,9 @@ impl InputSource for AppSource {
                         // The pipe ended, so the helper is exiting.
                         thread::sleep(Duration::from_millis(50));
                         match exited(&child) {
-                            Some(s) => format!("capture helper stopped ({s})"),
+                            Some(s) => {
+                                format!("capture helper stopped ({})", format_exit_status(s))
+                            }
                             None => "capture helper stopped".into(),
                         }
                     });
@@ -377,7 +396,10 @@ impl InputSource for AppSource {
                 {
                     return Err(msg);
                 }
-                return Err(format!("capture helper stopped ({status})"));
+                return Err(format!(
+                    "capture helper stopped ({})",
+                    format_exit_status(status)
+                ));
             }
             if Instant::now() > start_deadline {
                 return Err("capture helper did not start".into());
@@ -396,7 +418,7 @@ impl InputSource for AppSource {
                             // Give the reader a moment to deliver the helper's
                             // own last words (an `F` message) first.
                             thread::sleep(Duration::from_millis(200));
-                            format!("capture helper stopped ({status})")
+                            format!("capture helper stopped ({})", format_exit_status(status))
                         } else if opened.elapsed().saturating_sub(seen) > HUNG_AFTER {
                             "capture helper not responding".into()
                         } else {
@@ -490,6 +512,22 @@ pub fn run_helper(args: &[String]) -> Option<i32> {
     let code = match first {
         LIST_ARG => list_main(stdout),
         CAPTURE_ARG => {
+            std::panic::set_hook(Box::new(|info| {
+                let payload = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("panic");
+                let msg = match info.location() {
+                    Some(loc) => {
+                        format!("helper panic at {}:{}: {payload}", loc.file(), loc.line())
+                    }
+                    None => format!("helper panic: {payload}"),
+                };
+                let mut out = FrameWriter::new(io::stdout().lock());
+                let _ = out.fatal(&msg);
+            }));
             let mut out = FrameWriter::new(stdout);
             let target = match (args.get(2).map(String::as_str), args.get(3)) {
                 (Some(mode @ ("include" | "exclude")), Some(exe)) => AppTarget {
@@ -695,5 +733,19 @@ mod tests {
             ("firefox.exe", true)
         );
         assert!(parse_app_list("error: no audio service").is_err());
+    }
+
+    #[test]
+    fn describes_common_windows_crash_codes() {
+        assert_eq!(
+            describe_exit_code(0xc000_0374_u32 as i32),
+            Some("heap corruption")
+        );
+        assert_eq!(
+            describe_exit_code(0xc000_0005_u32 as i32),
+            Some("access violation")
+        );
+        assert_eq!(describe_exit_code(0), None);
+        assert_eq!(describe_exit_code(1), None);
     }
 }

@@ -86,7 +86,7 @@ struct Job {
 enum Phase {
     Idle,
     /// Recording, or monitoring without recording (see [`Recorder::is_monitor`]).
-    Recording(Recorder),
+    Recording(Box<Recorder>),
     Finishing(Arc<Mutex<Job>>),
 }
 
@@ -296,7 +296,7 @@ impl MultiRecorderApp {
         ) {
             Ok(rec) => {
                 self.last_session = Some(rec.dir().to_path_buf());
-                self.phase = Phase::Recording(rec);
+                self.phase = Phase::Recording(Box::new(rec));
             }
             Err(e) => self.message(format!("Could not start recording: {e:#}")),
         }
@@ -310,7 +310,7 @@ impl MultiRecorderApp {
         ) {
             Ok(rec) => {
                 self.message(format!("Monitor log: {}", rec.log_path().display()));
-                self.phase = Phase::Recording(rec);
+                self.phase = Phase::Recording(Box::new(rec));
             }
             Err(e) => self.message(format!("Could not start monitoring: {e:#}")),
         }
@@ -320,6 +320,7 @@ impl MultiRecorderApp {
         let Phase::Recording(rec) = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return;
         };
+        let rec = *rec;
         let job = Arc::new(Mutex::new(Job {
             text: "Stopping…".into(),
             ..Default::default()
@@ -844,11 +845,18 @@ impl MultiRecorderApp {
                     .iter()
                     .filter(|d| self.settings.selected.contains(&d.key()))
                     .collect();
+                let app_count = self.selected_apps().len();
                 let rate = selected
                     .iter()
                     .map(|d| resources::track_disk_rate(d.sample_rate, d.channels, format))
-                    .sum();
-                (rate, selected.len(), None)
+                    .sum::<f64>()
+                    + app_count as f64
+                        * resources::track_disk_rate(
+                            apps::APP_SAMPLE_RATE,
+                            apps::APP_CHANNELS,
+                            format,
+                        );
+                (rate, selected.len() + app_count, None)
             }
         };
         let recording = busiest.is_some();

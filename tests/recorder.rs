@@ -891,3 +891,66 @@ fn failed_live_export_falls_back_to_raw_capture() {
         10
     );
 }
+
+#[test]
+fn repeated_nonfatal_events_are_throttled_and_version_is_logged() {
+    struct FloodEvents;
+    impl InputSource for FloodEvents {
+        fn open(&mut self, sink: StreamSink) -> Result<ActiveStream, String> {
+            for _ in 0..200 {
+                let _ = sink.events.send(StreamEvent {
+                    fatal: false,
+                    message: "A buffer underrun or overrun occurred.".into(),
+                });
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop2 = stop.clone();
+            let thread = thread::spawn(move || {
+                let mut sink = sink;
+                while !stop2.load(Ordering::Relaxed) {
+                    sink.push(&[0.25f32; 480], 1);
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+            Ok(Box::new(FakeStream {
+                stop,
+                thread: Some(thread),
+            }))
+        }
+    }
+
+    let _serial = serial();
+    let root = tempfile::tempdir().unwrap();
+    let rec = Recorder::start(
+        root.path(),
+        vec![TrackSpec {
+            device_name: "cable".into(),
+            device_id: "fake:cable".into(),
+            sample_rate: 48_000,
+            channels: 1,
+            loopback: false,
+            source: Box::new(FloodEvents),
+        }],
+        test_config(),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(250));
+    let (dir, meta) = rec.stop(Duration::from_secs(5)).unwrap();
+
+    assert_eq!(meta.app_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    let log = std::fs::read_to_string(dir.join(session::LOG_FILE)).unwrap();
+    assert!(
+        log.contains(&format!("multirecorder {}", env!("CARGO_PKG_VERSION"))),
+        "{log}"
+    );
+    let underrun_lines: Vec<&str> = log.lines().filter(|l| l.contains("underrun")).collect();
+    assert!(
+        underrun_lines.len() <= 5,
+        "expected throttled underrun lines, got {}: {log}",
+        underrun_lines.len()
+    );
+    assert!(
+        log.contains("repeated 199 more time(s)"),
+        "expected summary repeat count in log: {log}"
+    );
+}
